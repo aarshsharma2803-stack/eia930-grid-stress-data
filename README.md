@@ -37,7 +37,7 @@ The cutoff is set per BA because some forecasts are biased. For FPC the median e
 |-|-|-|-|
 | Always negative | 0.037 | 0.500 | 0.000 |
 | Persistence rule | 0.186 | 0.772 | 0.290 |
-| Logistic regression | 0.263 | 0.811 | 0.424 |
+| Logistic regression | 0.264 | 0.812 | 0.428 |
 | Random forest | 0.335 | 0.864 | 0.466 |
 | Gradient boosting | 0.351 | 0.867 | 0.475 |
 
@@ -66,7 +66,7 @@ The cutoff is set per BA because some forecasts are biased. For FPC the median e
 4. Wait for the first code cell. In Colab it installs scikit-learn 1.9.1, the version the saved outputs come from.
 5. The loading cell (section 1.2) downloads `eba_hourly_wide.csv.gz` from this repository by itself.
    - If the download fails, an upload button appears. Download `eba_hourly_wide.csv.gz` from this repository and upload it there.
-6. Wait for the run to finish. It takes about 6 minutes on Colab's 2 CPUs. All 47 code cells should run with no errors and draw 23 figures.
+6. Wait for the run to finish. It takes about 6 minutes on Colab's 2 CPUs. All 48 code cells should run with no errors and draw 23 figures.
 
 ### Option B: on your own computer
 
