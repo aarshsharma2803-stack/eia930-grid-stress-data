@@ -55,6 +55,7 @@ The cutoff is set per BA because some forecasts are biased. For FPC the median e
 | `final_project.py` | The same notebook as a plain Python file (jupytext percent format). |
 | `eba_hourly_wide.csv.gz` | The compact hourly data file (8.5 MB) the notebook loads. |
 | `prep_wide.py` | Builds `eba_hourly_wide.csv.gz` from the EIA bulk file. |
+| `presentation.pdf` | The 8-slide final presentation (4 to 5 minutes), exported as PDF. |
 
 ## How to run
 
