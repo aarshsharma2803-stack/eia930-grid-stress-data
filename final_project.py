@@ -6,7 +6,20 @@
 #
 # Date: December 3, 2026
 #
-# Every hour, each power grid operator in the US publishes a forecast of how much electricity people will use, and later the actual amount. When actual demand comes in well above the forecast, the operator has to find extra power fast. In this project I try to predict those hours ahead of time, using only information that is known when the forecast is made.
+# Every hour, each power grid operator in the US publishes a forecast of how much electricity people will use, and later the actual amount. When actual demand comes in well above the forecast, the operator has to find extra power fast. In this project we try to predict those hours ahead of time, using only information that is known when the forecast is made.
+#
+# **Summary**
+#
+# | | |
+# |-|-|
+# | Question | At forecast time, will this hour's demand come in above the BA's own forecast by more than its usual worst miss (97th percentile of training errors)? |
+# | Data | EIA-930 hourly grid data, 20 balancing authorities, Jan 2024 to Dec 2025, 350,880 hours |
+# | Split | By time: train Jan 2024 to Jun 2025, validation Jul to Sep 2025, test Oct to Dec 2025 (used once) |
+# | Main metric | PR-AUC, because stress hours are rare (about 3%) and accuracy would reward never raising an alert |
+# | Best model | Histogram gradient boosting: test PR-AUC 0.351 (95% CI 0.310 to 0.391), against 0.186 for the best simple rule and 0.037 for never alerting |
+# | At the chosen threshold | Catches 42.8% of test stress hours, and 33.6% of its alerts are right |
+# | Main signal | Forecast errors repeat: yesterday's error at the same hour is the top feature |
+# | Main limit | Skill is uneven: strong for BAs with biased forecasts (CISO, NEVP, AZPS), little for the best-forecast BAs (TVA, BPAT, ERCO, MISO) |
 #
 # Sections:
 # 1. Introduction and loading
@@ -21,7 +34,7 @@
 # ### 1.1 Data source
 # The data comes from the U.S. Energy Information Administration (EIA) Open Data bulk download, file **EBA.zip**: https://api.eia.gov/bulk/EBA.zip. It holds the hourly Electric Grid Monitor data (form EIA-930). Every balancing authority (BA) in the lower 48 states reports these numbers to EIA every hour. A balancing authority is the operator that keeps supply and demand equal in its area, for example PJM or ERCOT (called ERCO in the data).
 #
-# The zip holds one very large text file with every series EIA publishes, so I first made a small file from it (code in section 1.5). The small file keeps 20 large BAs, the years 2024 and 2025, and one row per BA per hour.
+# The zip holds one very large text file with every series EIA publishes, so we first made a small file from it (code in section 1.5). The small file keeps 20 large BAs, the years 2024 and 2025, and one row per BA per hour.
 #
 # | Column | Meaning | Unit |
 # |-|-|-|
@@ -113,12 +126,12 @@ raw.describe().T.round(0)
 
 # %% [markdown]
 # ### 1.3 Cleaning
-# I clean in six steps and count how many values each step touches.
+# We clean in six steps and count how many values each step touches.
 #
-# 1. **Impossible demand.** Demand of zero or below, or more than 3 times or less than 0.2 times the BA's median, is a reporting error. I set it to missing.
+# 1. **Impossible demand.** Demand of zero or below, or more than 3 times or less than 0.2 times the BA's median, is a reporting error. We set it to missing.
 # 2. **Impossible forecasts.** The same rule for the forecast, using the median forecast.
 # 3. **Stuck forecasts.** A forecast that repeats the exact same MWh value for 4 or more hours in a row is a frozen feed, not a real forecast. Set to missing.
-# 4. **Demand far from its forecast.** If demand is more than double or less than half of the forecast, one of the two numbers is broken. Real forecast misses for a whole BA are much smaller than that, so I set demand to missing for those hours.
+# 4. **Demand far from its forecast.** If demand is more than double or less than half of the forecast, one of the two numbers is broken. Real forecast misses for a whole BA are much smaller than that, so we set demand to missing for those hours.
 # 5. **Impossible interchange.** Net interchange more than 3 times the BA's median demand is set to missing. (Big exporters like BPAT really do export more than their median demand, so the cutoff has to be loose.)
 # 6. **Fuels a BA does not have.** If a fuel column is more than 95% missing for a BA, the BA simply has no plants of that type (for example FPL has no wind series). Those are set to 0.
 #
@@ -156,7 +169,30 @@ df[FUELS] = df[FUELS].mask(not_reported, 0)
 pd.DataFrame(steps, columns=["step", "column", "values changed"])
 
 # %% [markdown]
-# **Missing values.** Short gaps of 3 hours or less are filled by linear interpolation inside each BA. Longer gaps are not filled, because a straight line over many hours would invent a demand curve. Rows where demand or forecast is still missing after this are flagged as `long_gap` and dropped before modeling (the target needs both). I drop them only after building the lag features, so the hourly grid stays regular.
+# **Leakage check on the cleaning rules.** The BA medians used in steps 1, 2 and 5 are computed over all 24 months, which includes the validation and test months. The rules are deliberately loose (3 times or 0.2 times the median), so they should only catch impossible values. The cell below recomputes the same rules with medians from the training months only (before July 2025, the split used in section 4) and counts how many values would be flagged differently.
+
+# %%
+r = raw.sort_values(["ba", "timestamp_utc"]).reset_index(drop=True)
+in_train = r.timestamp_utc < pd.Timestamp("2025-07-01")
+med_D_tr = r.ba.map(r[in_train].groupby("ba").D.median())
+med_DF_tr = r.ba.map(r[in_train].groupby("ba").DF.median())
+med_D_all = r.groupby("ba").D.transform("median")
+med_DF_all = r.groupby("ba").DF.transform("median")
+rule = lambda x, m: (x <= 0) | (x > 3 * m) | (x < 0.2 * m)
+diff = pd.Series({
+    "step 1 (demand)": int((rule(r.D, med_D_all) != rule(r.D, med_D_tr)).sum()),
+    "step 2 (forecast)": int((rule(r.DF, med_DF_all) != rule(r.DF, med_DF_tr)).sum()),
+    "step 5 (interchange)": int(((r.TI.abs() > 3 * med_D_all) != (r.TI.abs() > 3 * med_D_tr)).sum()),
+}, name="values flagged differently with train-only medians")
+print(diff.to_string())
+print("largest relative change in a BA median (all months vs train only): "
+      f"{((r.groupby('ba').D.median() / r[in_train].groupby('ba').D.median()) - 1).abs().max() * 100:.2f}%")
+
+# %% [markdown]
+# **What this shows:** With medians from the training months only, just 1 value is flagged differently (one demand value in step 1) out of about a million checked, and no forecast or interchange values. The BA medians move by at most 6.75%, far too little to matter for a rule that only fires at 3 times or 0.2 times the median. So using all 24 months for the cleaning medians leaks nothing useful into the test score.
+
+# %% [markdown]
+# **Missing values.** Short gaps of 3 hours or less are filled by linear interpolation inside each BA. Longer gaps are not filled, because a straight line over many hours would invent a demand curve. Rows where demand or forecast is still missing after this are flagged as `long_gap` and dropped before modeling (the target needs both). We drop them only after building the lag features, so the hourly grid stays regular.
 
 # %%
 def fill_short_gaps(s, max_len=3):
@@ -180,9 +216,19 @@ print("flagged rows per BA:", df[df.long_gap].groupby("ba").size().to_dict())
 print("\nTVA around 2024-01-21 06:00 UTC, after cleaning")
 display(df.loc[tva_window, ["ba", "timestamp_utc", "D", "DF", "NG", "TI"]])
 
+# Interpolation uses the value after a gap, so check how many filled D / DF values fall in the
+# validation and test months (these could feed the label of that hour).
+late = df.timestamp_utc >= pd.Timestamp("2025-07-01")
+filled_DD = (missing_before[["D", "DF"]] & df[["D", "DF"]].notna()).any(axis=1)
+print(f"\nhours with an interpolated D or DF: {filled_DD.sum()} in total, "
+      f"{(filled_DD & late).sum()} in the validation and test months (of {late.sum():,} hours there)")
+
+# %% [markdown]
+# **What this shows:** Interpolation fills a gap from the hours on both sides, so a filled value has seen a little of the future. Only 73 hours have an interpolated demand or forecast, and 25 of them are in the validation and test months (out of 88,320 hours there). The lag features use data from 24 hours back or older, so an interpolated value only reaches a feature through hours that were already in the past. The effect on any score is negligible.
+
 # %% [markdown]
 # ### 1.4 Local time and calendar
-# EIA stores time in UTC. Demand follows local clocks (people wake up at 7 am local time), so I convert each BA to its own time zone and build the calendar columns from local time. Holidays are the US federal holidays from pandas.
+# EIA stores time in UTC. Demand follows local clocks (people wake up at 7 am local time), so we convert each BA to its own time zone and build the calendar columns from local time. Holidays are the US federal holidays from pandas.
 
 # %%
 TZ = {"PJM": "America/New_York", "NYIS": "America/New_York", "ISNE": "America/New_York",
@@ -205,7 +251,7 @@ print("holiday hours:", df.holiday.sum(), " BAs per time zone:", pd.Series(TZ).v
 
 # %% [markdown]
 # ### 1.5 Appendix: how the compact file was made
-# This is the script I used on the full EBA.zip. It reads the large text file one line at a time (one line is one series), keeps only the series listed in 1.1, and pivots them to one row per BA and hour. It only runs if `EBA.zip` is next to the notebook, so the notebook still works without the big download.
+# This is the script we used on the full EBA.zip. It reads the large text file one line at a time (one line is one series), keeps only the series listed in 1.1, and pivots them to one row per BA and hour. It only runs if `EBA.zip` is next to the notebook, so the notebook still works without the big download.
 
 # %%
 def build_compact_file(zip_path="EBA.zip", out="eba_hourly_wide.csv.gz"):
@@ -258,7 +304,7 @@ else:
 #
 # **Why it matters.** If an operator knows a day ahead that some hours are likely to be under-forecast, it can hold more reserves for those hours, line up extra supply, or warn neighbours, which is cheaper and safer than reacting in real time.
 #
-# **Success metric.** Stress hours are rare (about 3% by design), so accuracy is useless: a model that always says "no stress" is about 97% accurate. I use:
+# **Success metric.** Stress hours are rare (about 3% by design), so accuracy is useless: a model that always says "no stress" is about 97% accurate. We use:
 # - **PR-AUC (average precision), primary.** It only looks at how well the model ranks the rare positive hours, and its no-skill value equals the share of positives.
 # - **Recall at fixed precision.** Out of all real stress hours, how many do we catch when we only accept alerts that are right at least a set share of the time. This matches how an operator would use the alerts.
 # - **ROC-AUC, secondary.** Common and easy to compare, but it looks good on rare classes even when precision is poor, so it is not the main number.
@@ -296,7 +342,7 @@ plt.show()
 
 # %% [markdown]
 # ## 3. Exploratory data analysis
-# All EDA from 3.3 onward uses the **training period only** (January 2024 to June 2025). The validation and test months are kept unseen, so nothing I learn by looking at plots can leak into the final score. Sections 3.1 and 3.2 look at data quality over the whole file, since that is what the cleaning in 1.3 was based on.
+# All EDA from 3.3 onward uses the **training period only** (January 2024 to June 2025). The validation and test months are kept unseen, so nothing we learn by looking at plots can leak into the final score. Sections 3.1 and 3.2 look at data quality over the whole file, since that is what the cleaning in 1.3 was based on.
 #
 # ### 3.1 Outliers
 
@@ -315,7 +361,7 @@ plt.tight_layout()
 plt.show()
 
 # %% [markdown]
-# **What this shows:** Before cleaning (left, log scale) a few points sit far away from everything else. TVA has one hour near 10 million MWh (the max in the `describe` table) and a few negative hours, and several BAs report hours with zero demand. These are reporting errors, not real demand. After the cleaning in 1.3 (right), every BA stays below 3 times its median. The dots above the whiskers are now real peak hours on hot or cold days, so I kept them.
+# **What this shows:** Before cleaning (left, log scale) a few points sit far away from everything else. TVA has one hour near 10 million MWh (the max in the `describe` table) and a few negative hours, and several BAs report hours with zero demand. These are reporting errors, not real demand. After the cleaning in 1.3 (right), every BA stays below 3 times its median. The dots above the whiskers are now real peak hours on hot or cold days, so we kept them.
 
 # %%
 def outlier_counts(s):
@@ -348,7 +394,7 @@ plt.show()
 # %% [markdown]
 # **What this shows:** Most BAs have a median error close to 0, which is what a good forecast looks like. A few do not. FPC's whole box sits around +30%, and LGEE, NEVP, PSCO and CISO also lean above zero, so their forecasts are low most of the time. The orange dots show that each cutoff sits near the top of that BA's own spread.
 #
-# The table above flags many hours as outliers: 32,859 by the IQR rule and 11,493 by |z| > 3 when all BAs are pooled. SOCO alone has 3,521 IQR outliers because its box is very narrow. I did **not** remove these. A large forecast miss is exactly the event I want to predict, so deleting it would delete the target. Only the impossible values from 1.3 were removed, and after that the largest error left is 94.0% (AZPS).
+# The table above flags many hours as outliers: 32,859 by the IQR rule and 11,493 by |z| > 3 when all BAs are pooled. SOCO alone has 3,521 IQR outliers because its box is very narrow. We did **not** remove these. A large forecast miss is exactly the event we want to predict, so deleting it would delete the target. Only the impossible values from 1.3 were removed, and after that the largest error left is 94.0% (AZPS).
 
 # %% [markdown]
 # ### 3.2 Missing values
@@ -373,7 +419,7 @@ plt.tight_layout()
 plt.show()
 
 # %% [markdown]
-# **What this shows:** Demand, forecast and generation are almost complete. No BA misses more than about 2% of any of them. The dark blocks are fuels a BA does not report at all, for example wind for CPLE, DUK, FPC, FPL and LGEE, or nuclear for PACE and PSCO. Those were set to 0 because the BA has no such plants. A few partial gaps are real (NG_OTH for SRP and PSCO, NG_COL for ISNE, NG_WAT for SOCO). They stay missing and are filled with the training median inside the model pipelines. CO2_EM is 72% to 88% empty for every BA, which is why I dropped it.
+# **What this shows:** Demand, forecast and generation are almost complete. No BA misses more than about 2% of any of them. The dark blocks are fuels a BA does not report at all, for example wind for CPLE, DUK, FPC, FPL and LGEE, or nuclear for PACE and PSCO. Those were set to 0 because the BA has no such plants. A few partial gaps are real (NG_OTH for SRP and PSCO, NG_COL for ISNE, NG_WAT for SOCO). They stay missing and are filled with the training median inside the model pipelines. CO2_EM is 72% to 88% empty for every BA, which is why we dropped it.
 
 # %% [markdown]
 # ### 3.3 Distributions
@@ -458,7 +504,7 @@ rate_hour = rate_heatmap("hour", range(24), "Share of stress hours by local hour
                          "Local hour of day", (14, 7))
 
 # %% [markdown]
-# **What this shows:** Stress hours are not spread evenly over the day, and the pattern is different for each BA. CISO has the strongest pattern: 20.8% of its 13:00 hours and 18.4% of its 12:00 hours are stress hours. That is the middle of the day, when solar output is highest, so my guess is that the forecast struggles with solar, but EIA-930 cannot confirm this. FPL (17.8% at midnight) and PJM have their stress hours at night, and SOCO around 4:00 (17.2%). Eight BAs (CPLE, DUK, ERCO, FPC, LGEE, MISO, SRP, SWPP) never go above 6% in any hour, so for them the hour of day says little. Trees can learn this kind of BA-by-hour combination, a straight-line model cannot.
+# **What this shows:** Stress hours are not spread evenly over the day, and the pattern is different for each BA. CISO has the strongest pattern: 20.8% of its 13:00 hours and 18.4% of its 12:00 hours are stress hours. That is the middle of the day, when solar output is highest, so our guess is that the forecast struggles with solar, but EIA-930 cannot confirm this. FPL (17.8% at midnight) and PJM have their stress hours at night, and SOCO around 4:00 (17.2%). Eight BAs (CPLE, DUK, ERCO, FPC, LGEE, MISO, SRP, SWPP) never go above 6% in any hour, so for them the hour of day says little. Trees can learn this kind of BA-by-hour combination, a straight-line model cannot.
 
 # %%
 rate_month = rate_heatmap("month", range(1, 13), "Share of stress hours by month and BA (training period)",
@@ -486,11 +532,11 @@ print("stress % by day:", by_dow.round(2).to_dict())
 print("stress % normal vs holiday:", by_hol.round(2).to_dict(), " holiday hours:", int(tr.holiday.sum()))
 
 # %% [markdown]
-# **What this shows:** Sunday has the most stress hours (4.18%) and Thursday the fewest (2.58%). Federal holidays have 3.96% against 2.97% on normal days. A likely reason is that weekend and holiday demand is less regular, so it is harder to forecast. The differences are small, though, and holidays are only 7,676 training hours, so I expect these features to help a little at most.
+# **What this shows:** Sunday has the most stress hours (4.18%) and Thursday the fewest (2.58%). Federal holidays have 3.96% against 2.97% on normal days. A likely reason is that weekend and holiday demand is less regular, so it is harder to forecast. The differences are small, though, and holidays are only 7,676 training hours, so we expect these features to help a little at most.
 
 # %% [markdown]
 # ### 3.5 Relationships with the forecast error
-# There is no weather data in EIA-930, so I cannot plot demand against temperature. Instead I look at how the error moves with hour, month, renewable share and interchange. To compare BAs on one scale I use the *relative error* `err / cutoff`, so the value 1 is the stress line for every BA.
+# There is no weather data in EIA-930, so we cannot plot demand against temperature. Instead we look at how the error moves with hour, month, renewable share and interchange. To compare BAs on one scale we use the *relative error* `err / cutoff`, so the value 1 is the stress line for every BA.
 
 # %%
 fig, axes = plt.subplots(2, 2, figsize=(15, 10))
@@ -628,11 +674,11 @@ plt.tight_layout()
 plt.show()
 
 # %% [markdown]
-# **What this shows:** Most features are only weakly correlated with each other. The strong pairs make sense: forecast level and demand 24 h earlier (both describe how high demand is), day of week and weekend, and the rolling errors with each other. The bottom row shows that no single feature has a strong straight-line link with the stress label. The largest is err_lag24 at about 0.2. So I expect a linear model to struggle and tree models to do better.
+# **What this shows:** Most features are only weakly correlated with each other. The strong pairs make sense: forecast level and demand 24 h earlier (both describe how high demand is), day of week and weekend, and the rolling errors with each other. The bottom row shows that no single feature has a strong straight-line link with the stress label. The largest is err_lag24 at about 0.2. So we expect a linear model to struggle and tree models to do better.
 
 # %% [markdown]
 # ### 3.8 Feature importance against the target
-# Mutual information measures how much knowing a feature reduces the uncertainty about the label. Unlike correlation, it also picks up relationships that are not straight lines. I use a random sample of 60,000 training hours to keep it fast.
+# Mutual information measures how much knowing a feature reduces the uncertainty about the label. Unlike correlation, it also picks up relationships that are not straight lines. We use a random sample of 60,000 training hours to keep it fast.
 
 # %%
 sample = tr.sample(60_000, random_state=SEED)
@@ -693,7 +739,7 @@ plt.tight_layout()
 plt.show()
 
 # %% [markdown]
-# **What this shows:** Stress hours (orange) do not form their own cloud. They lean to the right (higher PC1) but overlap heavily with normal hours. So there is no simple linear cut in the two main directions that separates the classes. This is also why I do not feed PCA components into the models: PCA keeps the directions with the most spread, and the small signals that predict stress would get lost.
+# **What this shows:** Stress hours (orange) do not form their own cloud. They lean to the right (higher PC1) but overlap heavily with normal hours. So there is no simple linear cut in the two main directions that separates the classes. This is also why we do not feed PCA components into the models: PCA keeps the directions with the most spread, and the small signals that predict stress would get lost.
 
 # %%
 load = pd.DataFrame(pca.components_[:2].T, index=FEATURES_ALL, columns=["PC1", "PC2"])
@@ -715,7 +761,7 @@ plt.show()
 
 # %% [markdown]
 # ### 3.10 Feature selection
-# Two features with a correlation above 0.9 carry almost the same information. For each such pair I keep the one with higher mutual information and drop the other. Features with mutual information of practically zero are kept for now: the tree models can still use them in combination, and permutation importance in section 5 checks them again on the test set.
+# Two features with a correlation above 0.9 carry almost the same information. For each such pair we keep the one with higher mutual information and drop the other. Features with mutual information of practically zero are kept for now: the tree models can still use them in combination, and permutation importance in section 5 checks them again on the test set.
 #
 # A second check drops features based on how much the model uses them. That needs a trained model, so it comes in section 4.7, where the choice is made on the validation months only. Its test scores are only looked at in section 5.7, after the test set has been opened.
 
@@ -730,6 +776,9 @@ for a, b, r in pairs:
     print(f"{a} vs {b}: r = {r:.2f}  ->  drop {b if mi[a] >= mi[b] else a}")
 FEATURES = [f for f in FEATURES_ALL if f not in drop]
 print(f"\nkept {len(FEATURES)} of {len(FEATURES_ALL)} features:", FEATURES)
+
+# %% [markdown]
+# **What this shows:** No pair goes above 0.9. The closest is forecast level against demand 24 h earlier (0.896), so this filter removes nothing and all 20 features stay. That is a result, not a skipped step: the features are not redundant enough to drop on correlation alone, which agrees with the PCA scree plot (10 components for 80% of the variance). The selection that actually tests features against the target is the model-based drop check in section 4.7.
 
 # %% [markdown]
 # ## 4. Models
@@ -790,23 +839,26 @@ pd.DataFrame(rows).set_index(["model", "set"]).round(3)
 # %% [markdown]
 # ### 4.3 Models tuned with time-series cross-validation
 # Three models, from simple to flexible:
-# - **Logistic regression:** a straight-line boundary. Needs scaling, so the scaler sits inside a pipeline and is only fit on the training part of each fold.
+# - **Logistic regression:** a straight-line boundary. Needs scaling, so the scaler sits inside a pipeline and is only fit on the training part of each fold. The BA and the day of week are one-hot encoded for it, because a straight line cannot use a category code like 0 to 6 sensibly.
 # - **Random forest:** many deep trees on random subsets, averaged.
 # - **Histogram gradient boosting:** trees built one after another, each fixing the errors of the previous ones. It handles missing values and the BA category directly.
 #
 # All three use class weights (`balanced`) so the rare stress hours count as much in total as the normal hours. Tuning uses `TimeSeriesSplit` with 4 folds on the training set: each fold trains on earlier months and validates on the months right after, which copies how the model is used in practice. The tuning score is PR-AUC.
 #
-# For the random forest I add one tie-break rule: I take the smallest `max_depth` whose mean CV score is within 0.001 of the best one. Differences that small are noise, and a shallower forest is simpler and less likely to overfit.
+# For the random forest we add one tie-break rule: We take the smallest `max_depth` whose mean CV score is within 0.001 of the best one. Differences that small are noise, and a shallower forest is simpler and less likely to overfit.
 
 # %%
 num_pipe = Pipeline([("imp", SimpleImputer(strategy="median")), ("sc", StandardScaler())])
-pre_linear = ColumnTransformer([("num", num_pipe, FEATURES), ("ba", OneHotEncoder(handle_unknown="ignore"), ["ba"])])
+# Day of week is a category, not a quantity, so the linear model gets it one-hot encoded.
+# The tree models keep it as a number: a split like dow >= 5 already picks out the weekend.
+pre_linear = ColumnTransformer([("num", num_pipe, [f for f in FEATURES if f != "dow"]),
+                                ("cat", OneHotEncoder(handle_unknown="ignore"), ["ba", "dow"])])
 pre_tree = ColumnTransformer([("num", SimpleImputer(strategy="median"), FEATURES),
                               ("ba", OneHotEncoder(handle_unknown="ignore"), ["ba"])])
 candidates = {
     "Logistic regression": (
         Pipeline([("pre", pre_linear), ("clf", LogisticRegression(class_weight="balanced", max_iter=3000))]),
-        {"clf__C": [0.00001, 0.0001, 0.001, 0.01, 0.1, 1.0]}),
+        {"clf__C": [0.0000001, 0.000001, 0.00001, 0.0001, 0.001, 0.01, 0.1, 1.0]}),
     "Random forest": (
         Pipeline([("pre", pre_tree), ("clf", RandomForestClassifier(
             n_estimators=150, class_weight="balanced_subsample", max_samples=0.25,
@@ -839,9 +891,9 @@ for name, (est, grid) in candidates.items():
 pd.DataFrame(rows).set_index("model").round(3)
 
 # %% [markdown]
-# **What this shows:** Both tree models beat logistic regression in cross-validation (PR-AUC 0.217 for random forest and 0.213 for gradient boosting, against 0.174 for logistic regression). The spread between folds is large (standard deviation around 0.07 to 0.08), because each fold covers different months and some months have many more stress hours than others.
+# **What this shows:** Both tree models beat logistic regression in cross-validation (PR-AUC 0.217 for random forest and 0.213 for gradient boosting, against 0.175 for logistic regression). The spread between folds is large (standard deviation around 0.07 to 0.08), because each fold covers different months and some months have many more stress hours than others.
 #
-# Logistic regression kept improving as C got smaller, and the best value was the smallest one tried (C = 0.00001). With such strong regularization the model mostly learns one base rate per BA, so the other features do not help it much in straight-line form. I stopped there because the gain from C = 0.0001 to 0.00001 was small (0.1709 to 0.1737) and its validation score went down.
+# Logistic regression is best with very strong regularization (C = 0.00001, CV PR-AUC 0.1754). The grid goes two steps further down on purpose, so the best value is not at its edge: at C = 0.000001 the score falls to 0.1541 and at C = 0.0000001 to 0.1488, so the peak is real and not a sign that the grid stopped too early. With such strong regularization the model mostly learns one base rate per BA, so the other features do not help it much in straight-line form.
 #
 # The random forest tie-break did not change the pick. Depth 12 had the best mean score (0.2171) and depth 20 was within 0.001 of it (0.2167), so the smaller one, depth 12, is kept.
 #
@@ -849,7 +901,7 @@ pd.DataFrame(rows).set_index("model").round(3)
 
 # %% [markdown]
 # ### 4.4 Learning curve
-# To see whether more data would help, I train the gradient boosting model on the most recent 3, 6, 9, 12 and 18 months of the training period and score it on those same months and on validation.
+# To see whether more data would help, we train the gradient boosting model on the most recent 3, 6, 9, 12 and 18 months of the training period and score it on those same months and on validation.
 
 # %%
 best_gb = models["Gradient boosting"]
@@ -908,7 +960,7 @@ hp.round(3)
 
 # %% [markdown]
 # ### 4.6 Choosing the decision threshold on validation
-# A model gives a probability, but an operator needs a yes or no. I pick the threshold on the **validation** set: the lowest probability cutoff where at least 30% of alerts are real stress hours, which gives the most recall at that precision. The test set is not used for this.
+# A model gives a probability, but an operator needs a yes or no. We pick the threshold on the **validation** set: the lowest probability cutoff where at least 30% of alerts are real stress hours, which gives the most recall at that precision. The test set is not used for this.
 
 # %%
 def pick_threshold(y, p, min_prec=P_TARGET):
@@ -928,11 +980,11 @@ for n, t in thresholds.items():
 print("\nbest model on validation PR-AUC:", best_name)
 
 # %% [markdown]
-# **What this shows:** At 30% precision, gradient boosting catches 33.0% of the validation stress hours with a threshold of 0.820, random forest 32.2% and logistic regression only 15.8%. The thresholds are well above 0.5 because the class weights push all probabilities up. Gradient boosting has the best validation PR-AUC, so it is the model I carry to the test set.
+# **What this shows:** At 30% precision, gradient boosting catches 33.0% of the validation stress hours with a threshold of 0.820, random forest 32.2% and logistic regression only 16.0%. The thresholds are well above 0.5 because the class weights push all probabilities up. Gradient boosting has the best validation PR-AUC, so it is the model we carry to the test set.
 
 # %% [markdown]
 # ### 4.7 Feature drop check on validation
-# Mutual information in 3.8 looks at one feature at a time. Here I ask the trained gradient boosting model which features it actually uses on the validation months (permutation importance), drop the ones with an importance of 0.0005 or less, and retrain. I also try two hand-picked drops: the grid mix features (renewable share and net imports) and all calendar features. Only validation scores are used to judge this. The test scores for the same models are in 5.7.
+# Mutual information in 3.8 looks at one feature at a time. Here we ask the trained gradient boosting model which features it actually uses on the validation months (permutation importance), drop the ones with an importance of 0.0005 or less, and retrain. We also try two hand-picked drops: the grid mix features (renewable share and net imports) and all calendar features. Only validation scores are used to judge this. The test scores for the same models are in 5.7.
 
 # %%
 gb_best = models["Gradient boosting"]
@@ -953,7 +1005,7 @@ pd.DataFrame({k: {"features": len(c), "val PR-AUC": average_precision_score(y_va
               for k, c in feature_sets.items()}).T.round(3)
 
 # %% [markdown]
-# **What this shows:** Eight features have a validation importance of 0.0005 or less (D_lag168, holiday, month_sin, net_import_lag24, ren_share_lag24, weekend, month_cos, D_lag24). Dropping them leaves 13 inputs (the BA counts as one) and lowers validation PR-AUC a little, from 0.265 to 0.259. Dropping only renewable share and net imports gives 0.263, and dropping all calendar features gives 0.249. No smaller set beats the full set on validation, so I keep all features. The calendar features help as a group, even though each one looked weak on its own in 3.8.
+# **What this shows:** Eight features have a validation importance of 0.0005 or less (D_lag168, holiday, month_sin, net_import_lag24, ren_share_lag24, weekend, month_cos, D_lag24). Dropping them leaves 13 inputs (the BA counts as one) and lowers validation PR-AUC a little, from 0.265 to 0.259. Dropping only renewable share and net imports gives 0.263, and dropping all calendar features gives 0.249. No smaller set beats the full set on validation, so we keep all features. The calendar features help as a group, even though each one looked weak on its own in 3.8.
 
 # %% [markdown]
 # ## 5. Evaluation on the test set
@@ -987,11 +1039,11 @@ plt.tight_layout()
 plt.show()
 
 # %% [markdown]
-# **What this shows:** On the test set gradient boosting has the best PR-AUC (0.351), then random forest (0.335), logistic regression (0.263) and the persistence rule (0.186). Always negative is 0.037. The recall at 30% precision follows the same order: 0.475, 0.466, 0.424 and 0.290.
+# **What this shows:** On the test set gradient boosting has the best PR-AUC (0.351), then random forest (0.335), logistic regression (0.264) and the persistence rule (0.186). Always negative is 0.037. The recall at 30% precision follows the same order: 0.475, 0.466, 0.428 and 0.290.
 #
 # All models score higher on test than on validation. The test months are not easier to learn. They simply have twice as many stress hours (3.67% vs 1.82%), and PR-AUC rises when positives are more common. So comparing models inside one data set is fair, but comparing one model across data sets is not. Random forest has the largest drop from train to validation, so it overfits more than gradient boosting.
 #
-# Gradient boosting and random forest are close on test (0.351 vs 0.335). That gap is smaller than the bootstrap interval in 5.7, so I do not count gradient boosting as clearly better. It is the model used below because it had the best validation score.
+# Gradient boosting and random forest are close on test (0.351 vs 0.335). That gap is smaller than the bootstrap interval in 5.7, so we do not count gradient boosting as clearly better. It is the model used below because it had the best validation score.
 
 # %% [markdown]
 # ### 5.2 Confusion matrix and classification report
@@ -1041,7 +1093,7 @@ plt.tight_layout()
 plt.show()
 
 # %% [markdown]
-# **What this shows:** At very low recall the tree models are right most of the time: their few most confident alerts are almost all real stress hours. After that, precision falls steadily as more hours are flagged. Gradient boosting and random forest lie almost on top of each other. Logistic regression and persistence only get to about 30% precision at best, and the last-week rule stays close to the no-skill line. The ROC curves give the same order (0.867, 0.864, 0.811, 0.772, 0.695), but all of them look fairly good there. That is why ROC-AUC is only the secondary metric for this rare class.
+# **What this shows:** At very low recall the tree models are right most of the time: their few most confident alerts are almost all real stress hours. After that, precision falls steadily as more hours are flagged. Gradient boosting and random forest lie almost on top of each other. Logistic regression and persistence only get to about 30% precision at best, and the last-week rule stays close to the no-skill line. The ROC curves give the same order (0.867, 0.864, 0.812, 0.772, 0.695), but all of them look fairly good there. That is why ROC-AUC is only the secondary metric for this rare class.
 
 # %% [markdown]
 # ### 5.4 Recall per BA (test)
@@ -1073,7 +1125,7 @@ per_ba.round(3)
 
 # %% [markdown]
 # ### 5.5 Calibration (test)
-# Calibration asks: when the model says 20%, does stress happen about 20% of the time? Class weights push probabilities up on purpose, so I expect the curves to sit below the diagonal.
+# Calibration asks: when the model says 20%, does stress happen about 20% of the time? Class weights push probabilities up on purpose, so we expect the curves to sit below the diagonal.
 
 # %%
 fig, ax = plt.subplots(figsize=(7.5, 6))
@@ -1164,7 +1216,7 @@ pd.DataFrame([{"month": m, **{k: v for k, v in eval_subset(te_df.m == m, str(m))
 # %% [markdown]
 # **What this shows:** The model beats persistence in each of the three test months. PR-AUC is highest in October (0.418) and lowest in December (0.309), even though December has the most stress hours (695, or 4.69% of hours). Alert precision stays between 0.303 and 0.369 every month, so the 30% target picked on validation held up month by month.
 #
-# **Bootstrap confidence intervals.** Hours on the same day are not independent, so I resample whole test days (300 times, with replacement) and recompute PR-AUC each time. The spread of those 300 values gives a 95% interval.
+# **Bootstrap confidence intervals.** Hours on the same day are not independent, so we resample whole test days (300 times, with replacement) and recompute PR-AUC each time. The spread of those 300 values gives a 95% interval.
 
 # %%
 rng = np.random.default_rng(SEED)
@@ -1187,9 +1239,9 @@ print("GB - RF    diff CI", ci(boot["GB"] - boot["RF"]), "| share of resamples G
 # %% [markdown]
 # **What this shows:** The 95% interval for the test PR-AUC is 0.310 to 0.391 for gradient boosting, 0.294 to 0.377 for random forest and 0.156 to 0.223 for persistence. Gradient boosting beats persistence in every resample, and the interval for their difference (0.136 to 0.187) is far from zero, so that gain is real.
 #
-# Gradient boosting against random forest is a different story. The interval for their difference runs from -0.001 to 0.032 and includes zero, and the gap between them (0.351 vs 0.335) is much smaller than the width of either model's own interval. So I cannot say gradient boosting is better than random forest. On this test set they are about equal.
+# Gradient boosting against random forest is a different story. The interval for their difference runs from -0.001 to 0.032 and includes zero, and the gap between them (0.351 vs 0.335) is much smaller than the width of either model's own interval. So we cannot say gradient boosting is better than random forest. On this test set they are about equal.
 #
-# **A fixed cutoff on the 14 unbiased BAs.** The per-BA cutoff could hide a weakness: a BA with very few stress hours in test (like PJM) cannot be judged. As a second label, I drop the six biased BAs and use one shared cutoff, the 97th percentile of the pooled training errors of the other 14. Then I retrain gradient boosting with the same settings and pick a new threshold on validation.
+# **A fixed cutoff on the 14 unbiased BAs.** The per-BA cutoff could hide a weakness: a BA with very few stress hours in test (like PJM) cannot be judged. As a second label, we drop the six biased BAs and use one shared cutoff, the 97th percentile of the pooled training errors of the other 14. Then we retrain gradient boosting with the same settings and pick a new threshold on validation.
 
 # %%
 clean14 = [b for b in order if b not in BIASED]
@@ -1230,16 +1282,16 @@ pd.DataFrame({k: {"features": len(c),
               for k, c in feature_sets.items()}).T.round(3)
 
 # %% [markdown]
-# **What this shows:** On test the four sets are close. The reduced set (0.353) and the set without renewable share and net imports (0.356) are slightly above the full set (0.351), and the set without calendar features is lower (0.335). These gaps are much smaller than the bootstrap interval above, so I stay with the choice made on validation and keep all features. Renewable share and net imports could be dropped without any loss.
+# **What this shows:** On test the four sets are close. The reduced set (0.353) and the set without renewable share and net imports (0.356) are slightly above the full set (0.351), and the set without calendar features is lower (0.335). These gaps are much smaller than the bootstrap interval above, so we stay with the choice made on validation and keep all features. Renewable share and net imports could be dropped without any loss.
 
 # %% [markdown]
 # ## 6. Discussion
 # ### Findings
-# - I built a classifier that flags, at forecast time, the hours where demand will come in above a BA's own forecast by more than that BA's usual worst miss (97th percentile of its training errors).
+# - We built a classifier that flags, at forecast time, the hours where demand will come in above a BA's own forecast by more than that BA's usual worst miss (97th percentile of its training errors).
 # - On the test months (October to December 2025), histogram gradient boosting reaches PR-AUC 0.351 and ROC-AUC 0.867. The best baseline, the persistence rule, reaches 0.186 and 0.772, and always negative 0.037. At the threshold chosen on validation the model catches 42.8% of test stress hours (recall 0.428), and 33.6% of its alerts are correct (precision 0.336).
-# - Random forest is about as good (test PR-AUC 0.335). The gap to gradient boosting is smaller than the bootstrap interval, so I do not call either one the clear winner.
+# - Random forest is about as good (test PR-AUC 0.335). The gap to gradient boosting is smaller than the bootstrap interval, so we do not call either one the clear winner.
 # - The strongest signal is that forecast errors repeat. Yesterday's error at the same hour is the top feature in both mutual information and permutation importance. Renewable share and net imports add nothing. Calendar features help a little as a group (test PR-AUC 0.351 with them, 0.335 without).
-# - The learning curve and the depth curve show overfitting for small data and deep trees. The tuned model sits close to the best depth, and its train, validation and test scores are close enough that I trust the test number.
+# - The learning curve and the depth curve show overfitting for small data and deep trees. The tuned model sits close to the best depth, and its train, validation and test scores are close enough that we trust the test number.
 #
 # ### Does the model really beat the baseline?
 # Overall, yes. The best model's PR-AUC is above the persistence rule on train, validation and test, and in every bootstrap resample of the test days (difference interval 0.136 to 0.187).
@@ -1252,7 +1304,7 @@ pd.DataFrame({k: {"features": len(c),
 # - **No weather data.** Temperature is the main reason demand surprises the forecast, and EIA-930 does not include it. Most of the misses the model cannot explain are probably weather that the BA's forecast also did not see.
 # - **Only 20 BAs and 2 years.** July to December appear only once in training, so seasonal patterns are learned from a single year.
 # - **The label drifts.** Validation had 1.82% stress hours and test 3.67%, while the cutoffs were built for 3%. AZPS and PSCO had many more stress hours in the test months. A cutoff learned once will slowly go out of date.
-# - **Forecast timing.** I assumed the day-ahead forecast is published before the day starts and only used actual data from 24 hours back or older. The exact publishing time differs by BA, so in real use a few lag features might be a little older than here.
+# - **Forecast timing.** We assumed the day-ahead forecast is published before the day starts and only used actual data from 24 hours back or older. The exact publishing time differs by BA, so in real use a few lag features might be a little older than here.
 # - **Probabilities are not calibrated**, because of the class weights.
 #
 # ### Next steps
